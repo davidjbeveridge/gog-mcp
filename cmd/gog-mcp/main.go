@@ -67,11 +67,7 @@ func main() {
 		return
 	}
 
-	server := &mcp.Server{
-		Catalog: catalog,
-		Runner:  gog.Runner{Path: gogPath},
-		Version: version,
-	}
+	server := mcp.NewServer(catalog, gog.Runner{Path: gogPath}, version)
 
 	if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())

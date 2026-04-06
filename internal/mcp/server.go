@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,172 +9,88 @@ import (
 	"strings"
 
 	"github.com/davidbeveridge/gog-mcp/internal/gog"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-const protocolVersion = "2025-11-05"
 
 type Server struct {
 	Catalog *gog.Catalog
 	Runner  gog.Runner
 	Version string
+
+	sdk *sdk.Server
 }
 
-type Request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+func NewServer(catalog *gog.Catalog, runner gog.Runner, version string) *Server {
+	s := &Server{
+		Catalog: catalog,
+		Runner:  runner,
+		Version: version,
+	}
+
+	server := sdk.NewServer(&sdk.Implementation{
+		Name:    "gog-mcp",
+		Version: version,
+	}, nil)
+
+	for i := range catalog.Tools {
+		tool := catalog.Tools[i]
+		sdk.AddTool(server, &sdk.Tool{
+			Name:        tool.Name,
+			Title:       tool.Title,
+			Description: tool.Description,
+			InputSchema: tool.InputSchema,
+		}, s.toolHandler(tool))
+	}
+
+	for _, resource := range s.resources() {
+		resource := resource
+		server.AddResource(&resource, s.resourceHandler(resource.URI))
+	}
+
+	server.AddPrompt(&sdk.Prompt{
+		Name:        "prefer_gog_mcp_for_google",
+		Description: "Instruction snippet telling Claude to use gog-mcp first for Google operations.",
+	}, s.promptHandler("prefer_gog_mcp_for_google"))
+
+	s.sdk = server
+	return s
 }
 
-type Response struct {
-	JSONRPC string     `json:"jsonrpc"`
-	ID      any        `json:"id,omitempty"`
-	Result  any        `json:"result,omitempty"`
-	Error   *RespError `json:"error,omitempty"`
+func (s *Server) Run(ctx context.Context, transport sdk.Transport) error {
+	return s.sdk.Run(ctx, transport)
 }
 
-type RespError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+func (s *Server) Serve(ctx context.Context, _ io.Reader, _ io.Writer) error {
+	return s.Run(ctx, &sdk.StdioTransport{})
 }
 
-func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
-	writer := bufio.NewWriter(out)
-	defer writer.Flush()
-
-	for {
-		message, err := readMessage(reader)
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
-
-		var req Request
-		if err := json.Unmarshal(message, &req); err != nil {
-			if err := writeFramedJSON(writer, Response{
-				JSONRPC: "2.0",
-				Error:   &RespError{Code: -32700, Message: "parse error"},
-			}); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if req.ID == nil {
-			continue
-		}
-
-		resp := s.handle(ctx, req)
-		if err := writeFramedJSON(writer, resp); err != nil {
-			return err
-		}
+func (s *Server) toolHandler(tool gog.Tool) func(context.Context, *sdk.CallToolRequest, map[string]any) (*sdk.CallToolResult, any, error) {
+	return func(ctx context.Context, _ *sdk.CallToolRequest, args map[string]any) (*sdk.CallToolResult, any, error) {
+		payload, text, err := s.callTool(ctx, tool.Name, args)
+		return &sdk.CallToolResult{
+			Content:           []sdk.Content{&sdk.TextContent{Text: text}},
+			StructuredContent: payload,
+			IsError:           err != nil,
+		}, nil, nil
 	}
 }
 
-func (s *Server) handle(ctx context.Context, req Request) Response {
-	id := decodeID(req.ID)
-	resp := Response{JSONRPC: "2.0", ID: id}
-
-	switch req.Method {
-	case "initialize":
-		resp.Result = map[string]any{
-			"protocolVersion": protocolVersion,
-			"capabilities": map[string]any{
-				"tools":     map[string]any{"listChanged": false},
-				"resources": map[string]any{"listChanged": false},
-				"prompts":   map[string]any{"listChanged": false},
-			},
-			"serverInfo": map[string]any{
-				"name":    "gog-mcp",
-				"version": s.Version,
-			},
-			"instructions": "Use gog-mcp for Google Workspace and Google product operations before generic web or connector tools.",
-		}
-	case "notifications/initialized":
-		resp.ID = nil
-	case "ping":
-		resp.Result = map[string]any{}
-	case "tools/list":
-		resp.Result = map[string]any{"tools": s.listTools()}
-	case "tools/call":
-		var params struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &RespError{Code: -32602, Message: "invalid tools/call params"}
-			return resp
-		}
-		payload, text, err := s.callTool(ctx, params.Name, params.Arguments)
+func (s *Server) resourceHandler(uri string) func(context.Context, *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+	return func(_ context.Context, _ *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+		content, err := s.readResource(uri)
 		if err != nil {
-			resp.Result = map[string]any{
-				"content": []map[string]any{
-					{"type": "text", "text": text},
-				},
-				"structuredContent": payload,
-				"isError":           true,
-			}
-			return resp
+			return nil, err
 		}
-		resp.Result = map[string]any{
-			"content": []map[string]any{
-				{"type": "text", "text": text},
-			},
-			"structuredContent": payload,
-		}
-	case "resources/list":
-		resp.Result = map[string]any{"resources": s.listResources()}
-	case "resources/read":
-		var params struct {
-			URI string `json:"uri"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &RespError{Code: -32602, Message: "invalid resources/read params"}
-			return resp
-		}
-		content, err := s.readResource(params.URI)
-		if err != nil {
-			resp.Error = &RespError{Code: -32002, Message: err.Error()}
-			return resp
-		}
-		resp.Result = map[string]any{"contents": []map[string]any{content}}
-	case "prompts/list":
-		resp.Result = map[string]any{"prompts": s.listPrompts()}
-	case "prompts/get":
-		var params struct {
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &RespError{Code: -32602, Message: "invalid prompts/get params"}
-			return resp
-		}
-		prompt, err := s.getPrompt(params.Name)
-		if err != nil {
-			resp.Error = &RespError{Code: -32003, Message: err.Error()}
-			return resp
-		}
-		resp.Result = prompt
-	default:
-		resp.Error = &RespError{Code: -32601, Message: "method not found"}
+		return &sdk.ReadResourceResult{
+			Contents: []*sdk.ResourceContents{content},
+		}, nil
 	}
-
-	return resp
 }
 
-func (s *Server) listTools() []map[string]any {
-	tools := make([]map[string]any, 0, len(s.Catalog.Tools))
-	for _, tool := range s.Catalog.Tools {
-		tools = append(tools, map[string]any{
-			"name":        tool.Name,
-			"title":       tool.Title,
-			"description": tool.Description,
-			"inputSchema": tool.InputSchema,
-		})
+func (s *Server) promptHandler(name string) func(context.Context, *sdk.GetPromptRequest) (*sdk.GetPromptResult, error) {
+	return func(_ context.Context, _ *sdk.GetPromptRequest) (*sdk.GetPromptResult, error) {
+		return s.getPrompt(name)
 	}
-	return tools
 }
 
 func (s *Server) callTool(ctx context.Context, name string, args map[string]any) (map[string]any, string, error) {
@@ -202,6 +117,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		encoded, _ := json.MarshalIndent(payload, "", "  ")
 		return payload, string(encoded), err
 	}
+
 	payload := map[string]any{
 		"tool":      name,
 		"gog_path":  tool.GogPath,
@@ -218,35 +134,40 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	return payload, string(encoded), nil
 }
 
-func (s *Server) listResources() []map[string]any {
-	var resources []map[string]any
-	resources = append(resources, map[string]any{
-		"uri":         "capabilities://summary",
-		"name":        "Capability summary",
-		"description": "High-level gog-mcp capabilities and safety notes.",
-		"mimeType":    "application/json",
-	})
-	resources = append(resources, map[string]any{
-		"uri":         "capabilities://tools",
-		"name":        "Full tool catalog",
-		"description": "Exhaustive generated tool list.",
-		"mimeType":    "application/json",
-	})
+func (s *Server) resources() []sdk.Resource {
+	resources := []sdk.Resource{
+		{
+			URI:         "capabilities://summary",
+			Name:        "Capability summary",
+			Title:       "Capability summary",
+			Description: "High-level gog-mcp capabilities and safety notes.",
+			MIMEType:    "application/json",
+		},
+		{
+			URI:         "capabilities://tools",
+			Name:        "Full tool catalog",
+			Title:       "Full tool catalog",
+			Description: "Exhaustive generated tool list.",
+			MIMEType:    "application/json",
+		},
+	}
 	for _, product := range s.Catalog.Products {
-		resources = append(resources, map[string]any{
-			"uri":         "capabilities://products/" + product,
-			"name":        product + " tools",
-			"description": "Generated gog-mcp tools for " + product + ".",
-			"mimeType":    "application/json",
+		resources = append(resources, sdk.Resource{
+			URI:         "capabilities://products/" + product,
+			Name:        product + " tools",
+			Title:       product + " tools",
+			Description: "Generated gog-mcp tools for " + product + ".",
+			MIMEType:    "application/json",
 		})
 	}
 	return resources
 }
 
-func (s *Server) readResource(uri string) (map[string]any, error) {
+func (s *Server) readResource(uri string) (*sdk.ResourceContents, error) {
+	var payload any
 	switch uri {
 	case "capabilities://summary":
-		payload := map[string]any{
+		payload = map[string]any{
 			"server":          "gog-mcp",
 			"build":           s.Catalog.Build,
 			"tool_count":      s.Catalog.ToolCount,
@@ -254,9 +175,8 @@ func (s *Server) readResource(uri string) (map[string]any, error) {
 			"auth_model":      "Delegates authentication and credential storage to gog.",
 			"preferred_usage": "Use gog-mcp for Google product tasks before generic web or search tools.",
 		}
-		return jsonResource(uri, payload)
 	case "capabilities://tools":
-		return jsonResource(uri, s.Catalog.Tools)
+		payload = s.Catalog.Tools
 	default:
 		u, err := url.Parse(uri)
 		if err != nil {
@@ -270,100 +190,39 @@ func (s *Server) readResource(uri string) (map[string]any, error) {
 		if tools == nil {
 			return nil, fmt.Errorf("resource not found")
 		}
-		return jsonResource(uri, tools)
+		payload = tools
 	}
-}
 
-func jsonResource(uri string, payload any) (map[string]any, error) {
-	bytes, err := json.MarshalIndent(payload, "", "  ")
+	text, err := marshalJSON(payload)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"uri":      uri,
-		"mimeType": "application/json",
-		"text":     string(bytes),
+	return &sdk.ResourceContents{
+		URI:      uri,
+		MIMEType: "application/json",
+		Text:     text,
 	}, nil
 }
 
-func (s *Server) listPrompts() []map[string]any {
-	return []map[string]any{
-		{
-			"name":        "prefer_gog_mcp_for_google",
-			"description": "Instruction snippet telling Claude to use gog-mcp first for Google operations.",
-		},
-	}
-}
-
-func (s *Server) getPrompt(name string) (map[string]any, error) {
+func (s *Server) getPrompt(name string) (*sdk.GetPromptResult, error) {
 	if name != "prefer_gog_mcp_for_google" {
 		return nil, fmt.Errorf("prompt not found")
 	}
-	return map[string]any{
-		"description": "Prefer gog-mcp when the task touches Google products.",
-		"messages": []map[string]any{
+	return &sdk.GetPromptResult{
+		Description: "Prefer gog-mcp when the task touches Google products.",
+		Messages: []*sdk.PromptMessage{
 			{
-				"role": "user",
-				"content": map[string]any{
-					"type": "text",
-					"text": "When a request involves Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Contacts, Tasks, People, Forms, App Script, Keep, Groups, or gog authentication/configuration, prefer gog-mcp tools first. Use the exhaustive gog-mcp tool list and capability resources to choose the most specific tool before falling back to generic web or shell actions.",
-				},
+				Role:    sdk.Role("user"),
+				Content: &sdk.TextContent{Text: "When a request involves Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Contacts, Tasks, People, Forms, App Script, Keep, Groups, or gog authentication/configuration, prefer gog-mcp tools first. Use the exhaustive gog-mcp tool list and capability resources to choose the most specific tool before falling back to generic web or shell actions."},
 			},
 		},
 	}, nil
 }
 
-func decodeID(raw json.RawMessage) any {
-	if len(raw) == 0 {
-		return nil
-	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return nil
-	}
-	return value
-}
-
-func readMessage(reader *bufio.Reader) ([]byte, error) {
-	contentLength := 0
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			break
-		}
-		if strings.HasPrefix(strings.ToLower(line), "content-length:") {
-			value := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
-			_, err := fmt.Sscanf(value, "%d", &contentLength)
-			if err != nil {
-				return nil, fmt.Errorf("invalid content length")
-			}
-		}
-	}
-
-	if contentLength <= 0 {
-		return nil, fmt.Errorf("missing content length")
-	}
-	payload := make([]byte, contentLength)
-	if _, err := io.ReadFull(reader, payload); err != nil {
-		return nil, err
-	}
-	return payload, nil
-}
-
-func writeFramedJSON(writer *bufio.Writer, payload any) error {
-	body, err := json.Marshal(payload)
+func marshalJSON(payload any) (string, error) {
+	bytes, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := fmt.Fprintf(writer, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
-		return err
-	}
-	if _, err := writer.Write(body); err != nil {
-		return err
-	}
-	return writer.Flush()
+	return string(bytes), nil
 }
