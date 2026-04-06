@@ -13,7 +13,7 @@ Install `gog-mcp` when you want Claude or another MCP-capable agent to use `gog`
 ### Supported baseline
 
 - `gog` `v0.11.0` or newer
-- Go `1.23+` if building from source
+- Go `1.25+` if building from source
 - Any MCP client that can launch a stdio server
 - Node.js and `npx` if you want to build a Claude Desktop `.mcpb` bundle
 - `openssl` if you want to generate a self-signed development signing certificate for `.mcpb`
@@ -23,8 +23,8 @@ Install `gog-mcp` when you want Claude or another MCP-capable agent to use `gog`
 ```bash
 go build -o ./bin/gog-mcp ./cmd/gog-mcp
 gog version
-gog auth credentials set /path/to/credentials.json
-gog auth add you@example.com --services all
+gog auth credentials set /path/to/credentials.json --client personal
+gog auth add you@example.com --client personal --services all
 ./bin/gog-mcp --check-setup
 ```
 
@@ -52,8 +52,16 @@ Important: the OAuth client itself does not pre-bind the Google scopes. `gog` re
 
 ### 3. Register the OAuth client with `gog`
 
+Store the downloaded desktop OAuth client JSON inside `gog` first. Give it a stable local name with `--client`; that same name is what you pass later to `gog auth add`.
+
 ```bash
-gog auth credentials set /path/to/credentials.json
+gog auth credentials set /path/to/credentials.json --client personal
+```
+
+Example using a local secrets file:
+
+```bash
+gog auth credentials set ~/.secrets/google-cloud-oauth-client-id.json --client personal
 ```
 
 Useful checks:
@@ -68,13 +76,13 @@ gog auth services --markdown
 Broad access:
 
 ```bash
-gog auth add you@example.com --services all
+gog auth add you@example.com --client personal --services all
 ```
 
 More limited read-only example:
 
 ```bash
-gog auth add you@example.com --services gmail,calendar,drive,docs,slides,sheets --readonly
+gog auth add you@example.com --client personal --services gmail,calendar,drive,docs,slides,sheets --readonly
 ```
 
 Verify:
@@ -83,6 +91,13 @@ Verify:
 gog auth status --json --results-only
 ./bin/gog-mcp --check-setup
 ```
+
+Practical notes:
+
+- `gog auth credentials set` stores the OAuth client JSON; it does not log you in.
+- `gog auth add` is the step that opens the browser and stores the refresh token for a specific Google account.
+- Use the same `--client` name on both commands so `gog` knows which stored OAuth client to use for login.
+- If you omit `--client`, `gog` falls back to its default client selection rules, which is less explicit and easier to misconfigure when you have more than one client stored.
 
 ### 5. Register the MCP server
 
