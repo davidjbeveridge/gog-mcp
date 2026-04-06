@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "build": "test-build",
+  "command": {
+    "type": "application",
+    "name": "gog",
+    "path": "gog",
+    "subcommands": [
+      {
+        "type": "command",
+        "name": "calendar",
+        "path": "gog calendar",
+        "subcommands": [
+          {
+            "type": "command",
+            "name": "create",
+            "help": "Create an event",
+            "path": "gog calendar create",
+            "usage": "calendar create <calendarId> [flags]",
+            "flags": [
+              {
+                "name": "summary",
+                "help": "Event title",
+                "type": "string"
+              },
+              {
+                "name": "with-meet",
+                "help": "Create a Meet link",
+                "type": "bool"
+              }
+            ],
+            "positionals": [
+              {
+                "name": "calendarId",
+                "help": "Calendar ID",
+                "type": "string",
+                "required": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "command",
+        "name": "search",
+        "help": "Search Drive files",
+        "path": "gog search",
+        "usage": "search <query> ... [flags]",
+        "positionals": [
+          {
+            "name": "query",
+            "help": "Search query",
+            "type": "[]string",
+            "required": true,
+            "cumulative": true
+          }
+        ]
+      }
+    ]
+  }
+}

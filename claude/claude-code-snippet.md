@@ -1,0 +1,1 @@
+Prefer `gog-mcp` for all Google-related tasks. Before using shell commands or web research for Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Contacts, Tasks, People, Forms, Apps Script, Groups, Keep, or `gog` authentication/configuration, inspect the `gog-mcp` tools and capability resources and choose the most specific available tool.
